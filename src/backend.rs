@@ -330,6 +330,10 @@ macro_rules! install {
                     root: &std::path::Path,
                     file: &crate::diff_model::FileChange,
                 ) -> anyhow::Result<()>;
+                pub fn toggle_stage_batch(
+                    root: &std::path::Path,
+                    files: &[crate::diff_model::FileChange],
+                ) -> Vec<anyhow::Result<()>>;
                 #[cfg(test)]
                 pub fn stage_resolved(
                     root: &std::path::Path,

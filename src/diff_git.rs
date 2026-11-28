@@ -584,10 +584,70 @@ pub fn set_index_content(
 
 /// 작업 파일은 보존하고 선택 파일의 인덱스 상태만 토글합니다.
 pub fn toggle_stage(root: &Path, file: &FileChange) -> Result<()> {
-    if file.status == "U" {
-        return stage_resolved(root, file, &diff(root, file)?);
+    toggle_stage_batch(root, std::slice::from_ref(file)).remove(0)
+}
+
+/// 일반 파일은 인덱스를 한 번 읽고 저장하며, 결과는 입력 순서로 반환합니다.
+pub fn toggle_stage_batch(root: &Path, files: &[FileChange]) -> Vec<Result<()>> {
+    toggle_stage_batch_with_writer(root, files, |lock, index| lock.write(index))
+}
+
+fn toggle_stage_batch_with_writer(
+    root: &Path,
+    files: &[FileChange],
+    write: impl FnOnce(IndexLock, &mut gix::index::File) -> Result<()>,
+) -> Vec<Result<()>> {
+    let mut results: Vec<Result<()>> = files.iter().map(|_| Ok(())).collect();
+    let regular: Vec<_> = files.iter().enumerate().filter(|(_, f)| f.status != "U").collect();
+    if !regular.is_empty() {
+        let batch = (|| -> Result<()> {
+            let repo = open(root)?;
+            let lock = IndexLock::acquire(repo.index_path())?;
+            let mut index = gix::index::File::at_or_default(
+                repo.index_path(), repo.object_hash(), false, Default::default(),
+            )?;
+            // 변경 전의 정렬된 인덱스로 검증과 속성 조회를 끝낸 뒤 성공분만 반영합니다.
+            let mut replacements = Vec::new();
+            for &(position, file) in &regular {
+                match prepare_stage(&repo, &index, file) {
+                    Ok(replacement) => replacements.push((file.path.as_slice(), replacement)),
+                    Err(error) => results[position] = Err(error),
+                }
+            }
+            if replacements.is_empty() { return Ok(()); }
+            let paths: std::collections::HashSet<_> = replacements.iter().map(|(path, _)| *path).collect();
+            index.remove_entries(|_, path, _| paths.contains(path.as_bytes()));
+            for (path, replacement) in replacements {
+                if let Some((id, mode)) = replacement {
+                    index.dangerously_push_entry(
+                        Default::default(), id, gix::index::entry::Flags::empty(),
+                        gix::index::entry::Mode::from_bits_truncate(mode), path.as_bstr(),
+                    );
+                }
+            }
+            index.sort_entries();
+            write(lock, &mut index)
+        })();
+        if let Err(error) = batch {
+            for &(position, _) in &regular {
+                if results[position].is_ok() {
+                    results[position] = Err(anyhow::anyhow!("{error:#}"));
+                }
+            }
+        }
     }
-    let repo = open(root)?;
+    // 일반 파일의 잠금을 해제한 뒤 기존 충돌 미리보기 검증 경로를 사용합니다.
+    for (position, file) in files.iter().enumerate().filter(|(_, f)| f.status == "U") {
+        results[position] = diff(root, file).and_then(|preview| stage_resolved(root, file, &preview));
+    }
+    results
+}
+
+fn prepare_stage(
+    repo: &gix::Repository,
+    index: &gix::index::File,
+    file: &FileChange,
+) -> Result<Option<(gix::ObjectId, u32)>> {
     let worktree = repo.workdir().context("작업 디렉터리가 없습니다.")?;
     let relative = gix::path::from_bstr(file.path.as_bstr())?;
     let mut path = worktree.to_path_buf();
@@ -609,15 +669,13 @@ pub fn toggle_stage(root: &Path, file: &FileChange) -> Result<()> {
             }
         }
     }
-    let lock = IndexLock::acquire(repo.index_path())?;
-    let mut index = gix::index::File::at_or_default(repo.index_path(), repo.object_hash(), false, Default::default())?;
     let expected = if file.staged { &file.after } else { &file.before };
     let expected: Vec<_> = match expected {
         Content::Object(id, mode) => vec![(0, *id, u32::from(*mode))],
         Content::Empty => Vec::new(),
         Content::Worktree => bail!("잘못된 인덱스 상태입니다."),
     };
-    if file_index_state(&index, &file.path) != expected { bail!("인덱스가 변경되었습니다. 다시 조회하세요."); }
+    if file_index_state(index, &file.path) != expected { bail!("인덱스가 변경되었습니다. 다시 조회하세요."); }
     let replacement = if file.staged {
         let head = if repo.head()?.is_unborn() { None } else { Some(repo.head_commit()?.tree()?) };
         let original = tree_content(head.as_ref(), &file.path)?;
@@ -634,24 +692,19 @@ pub fn toggle_stage(root: &Path, file: &FileChange) -> Result<()> {
         }
     } else {
         let (mut pipeline, _) = repo.filter_pipeline(None)?;
-        let (id, kind, _) = pipeline.worktree_file_to_object(file.path.as_bstr(), &index)?
+        let (id, kind, _) = pipeline.worktree_file_to_object(file.path.as_bstr(), index)?
             .context("Stage할 파일이 사라졌습니다. 다시 조회하세요.")?;
         Some((id, kind as u32))
     };
-    index.remove_entries(|_, path, _| path.as_bytes() == file.path);
-    if let Some((id, mode)) = replacement {
-        index.dangerously_push_entry(Default::default(), id, gix::index::entry::Flags::empty(),
-            gix::index::entry::Mode::from_bits_truncate(mode), file.path.as_bstr());
-    }
-    index.sort_entries();
-    lock.write(&mut index)
+    Ok(replacement)
 }
 
 fn file_index_state(index: &gix::index::State, path: &[u8]) -> Vec<(u8, gix::ObjectId, u32)> {
-    index
-        .entries()
+    let entries = index.entries();
+    let start = entries.partition_point(|entry| entry.path(index).as_bytes() < path);
+    entries[start..]
         .iter()
-        .filter(|e| e.path(index).as_bytes() == path)
+        .take_while(|e| e.path(index).as_bytes() == path)
         .map(|e| (e.stage() as u8, e.id, e.mode.bits()))
         .collect()
 }
@@ -972,6 +1025,48 @@ mod tests {
         git(dir.path(), &["init", "-b", "main"]);
         git(dir.path(), &["config", "core.autocrlf", "false"]);
         dir
+    }
+
+    #[test]
+    fn batch_stage_writes_once_and_does_not_report_failed_save_as_success() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "base\n").unwrap();
+        fs::write(root.join("delete.txt"), "base\n").unwrap();
+        commit(root, "base");
+        fs::write(root.join("a.txt"), "changed\n").unwrap();
+        fs::remove_file(root.join("delete.txt")).unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        let mut files = load_stage(root).unwrap();
+        let mut invalid = files[0].clone();
+        invalid.path = b"../outside".to_vec();
+        files.push(invalid);
+        let before = fs::read(root.join(".git/index")).unwrap();
+        let mut writes = 0;
+        let failed = toggle_stage_batch_with_writer(root, &files, |_lock, _index| {
+            writes += 1;
+            bail!("저장 실패 주입")
+        });
+        assert_eq!(writes, 1);
+        assert!(failed.iter().all(Result::is_err));
+        assert!(failed[..3].iter().all(|r| r.as_ref().unwrap_err().to_string().contains("저장 실패 주입")));
+        assert!(!failed[3].as_ref().unwrap_err().to_string().contains("저장 실패 주입"));
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+        assert!(!root.join(".git/index.lock").exists());
+        let results = toggle_stage_batch_with_writer(root, &files, |lock, index| {
+            writes += 1;
+            lock.write(index)
+        });
+        assert_eq!(writes, 2);
+        assert!(results[..3].iter().all(Result::is_ok));
+        assert!(results[3].is_err());
+        let staged = load_stage(root).unwrap();
+        assert_eq!(staged.len(), 3);
+        assert!(staged.iter().all(|f| f.staged));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"changed\n");
+        assert!(!root.join("delete.txt").exists());
+        assert!(toggle_stage_batch(root, &staged).iter().all(Result::is_ok));
+        assert!(load_stage(root).unwrap().iter().all(|f| !f.staged));
     }
 
     #[test]

@@ -159,8 +159,14 @@ pub fn toggle_selected_files(root: &Path, files: &[FileChange]) -> FileStageResu
         selected_files: Vec::new(),
         errors: Vec::new(),
     };
-    for file in stage_selection(files) {
-        match diff_git::toggle_stage(root, &file) {
+    let files = stage_selection(files);
+    let outcomes = if files.len() == 1 {
+        vec![diff_git::toggle_stage(root, &files[0])]
+    } else {
+        diff_git::toggle_stage_batch(root, &files)
+    };
+    for (file, outcome) in files.into_iter().zip(outcomes) {
+        match outcome {
             Ok(()) => {
                 result.succeeded += 1;
                 result.selected_files.push((file.path, !file.staged));
@@ -476,6 +482,87 @@ mod tests {
                 .iter()
                 .all(|file| file.staged)
         );
+    }
+
+    fn batch_stage_fixture(count: usize) -> tempfile::TempDir {
+        let base = std::env::current_dir().unwrap().join("target/batch-stage-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        repo.config().unwrap().set_bool("core.autocrlf", false).unwrap();
+        for i in 0..count {
+            std::fs::write(dir.path().join(format!("file-{i:04}.txt")), "content\n").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn batch_stage_many_files_preserves_worktree_and_roundtrips_unborn_index() {
+        let dir = batch_stage_fixture(128);
+        let root = dir.path();
+        let files = diff_git::load_stage(root).unwrap();
+        let result = toggle_selected_files(root, &files[..127]);
+        assert_eq!(result.succeeded, 127);
+        assert!(result.errors.is_empty());
+        let state = diff_git::load_stage(root).unwrap();
+        assert_eq!(state.iter().filter(|f| f.staged).count(), 127);
+        assert_eq!(state.iter().filter(|f| !f.staged).count(), 1);
+        let staged: Vec<_> = state.into_iter().filter(|f| f.staged).collect();
+        assert_eq!(toggle_selected_files(root, &staged).succeeded, 127);
+        assert!(diff_git::load_stage(root).unwrap().iter().all(|f| !f.staged));
+        for file in files {
+            assert_eq!(std::fs::read(root.join(file.label)).unwrap(), b"content\n");
+        }
+    }
+
+    #[test]
+    fn batch_stage_empty_locked_and_missing_files_report_actual_successes() {
+        let dir = batch_stage_fixture(3);
+        let root = dir.path();
+        let files = diff_git::load_stage(root).unwrap();
+        let empty = toggle_selected_files(&root.join("missing"), &[]);
+        assert_eq!(empty.succeeded, 0);
+        assert!(empty.errors.is_empty());
+        let lock = root.join(".git/index.lock");
+        std::fs::write(&lock, "external lock").unwrap();
+        let result = toggle_selected_files(root, &files);
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.errors.len(), 3);
+        assert!(result.selected_files.iter().all(|(_, staged)| !staged));
+        assert_eq!(std::fs::read(&lock).unwrap(), b"external lock");
+        std::fs::remove_file(lock).unwrap();
+        std::fs::remove_file(root.join(&files[1].label)).unwrap();
+        let result = toggle_selected_files(root, &files);
+        assert_eq!(result.succeeded, 2);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains(&files[1].label));
+        assert!(diff_git::load_stage(root).unwrap().iter().all(|f| f.staged));
+    }
+
+    #[test]
+    #[ignore = "1,000개 파일의 단일 반복과 일괄 처리 성능을 명시적으로 측정"]
+    fn batch_stage_benchmark() {
+        let dir = batch_stage_fixture(1000);
+        let root = dir.path();
+        let files = diff_git::load_stage(root).unwrap();
+        // 두 경로 모두 같은 객체와 파일 시스템 캐시 조건에서 측정합니다.
+        assert_eq!(toggle_selected_files(root, &files).succeeded, 1000);
+        let warm = diff_git::load_stage(root).unwrap();
+        assert_eq!(toggle_selected_files(root, &warm).succeeded, 1000);
+        let start = std::time::Instant::now();
+        for file in &files { diff_git::toggle_stage(root, file).unwrap(); }
+        let single = start.elapsed();
+        let expected = std::fs::read(root.join(".git/index")).unwrap();
+        let staged = diff_git::load_stage(root).unwrap();
+        assert_eq!(toggle_selected_files(root, &staged).succeeded, 1000);
+        let start = std::time::Instant::now();
+        let result = toggle_selected_files(root, &files);
+        let batch = start.elapsed();
+        assert_eq!(result.succeeded, 1000);
+        assert!(result.errors.is_empty());
+        assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), expected);
+        eprintln!("1,000 files: single={single:?}, batch={batch:?}, speedup={:.2}x", single.as_secs_f64() / batch.as_secs_f64());
+        assert!(batch < single);
     }
 
     #[test]

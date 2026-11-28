@@ -19,6 +19,7 @@ pub struct CommitDialog {
     amend: bool,
     normal_message: String,
     amend_message: String,
+    message_edited: bool,
     loading: bool,
     busy: bool,
     error: Option<String>,
@@ -32,8 +33,13 @@ impl EventEmitter<CommitDialogEvent> for CommitDialog {}
 impl CommitDialog {
     pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(TextInput::text_area);
-        editor.update(cx, |input, _| input.enabled = false);
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&editor, |this, _, _: &crate::text_input::Changed, _| {
+            if this.loading {
+                this.message_edited = true;
+            }
+        })
+        .detach();
         let task = crate::backend::spawn(cx.background_executor(), move || {
             repository::prepare_commit(&path)
         });
@@ -44,12 +50,18 @@ impl CommitDialog {
                 match result {
                     Ok(draft) => {
                         this.error = None;
-                        this.normal_message = draft.default_message.clone();
                         this.amend_message = draft.last_message.clone();
                         this.editor.update(cx, |input, cx| {
-                            input.enabled = true;
-                            input.set_text(&draft.default_message, cx);
+                            if let Some(message) = initial_message(
+                                &input.text(),
+                                &draft.default_message,
+                                this.message_edited,
+                                input.is_composing(),
+                            ) {
+                                input.set_text(&message, cx);
+                            }
                         });
+                        this.normal_message = this.editor.read(cx).text();
                         this.draft = Some(draft);
                     }
                     Err(error) => this.error = Some(format!("{error:#}")),
@@ -65,6 +77,7 @@ impl CommitDialog {
             amend: false,
             normal_message: String::new(),
             amend_message: String::new(),
+            message_edited: false,
             loading: true,
             busy: false,
             error: None,
@@ -81,7 +94,7 @@ impl CommitDialog {
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         self.editor.update(cx, |input, cx| {
-            input.enabled = !busy && !self.loading;
+            input.enabled = !busy;
             cx.notify();
         });
         cx.notify();
@@ -228,9 +241,8 @@ impl Render for CommitDialog {
                         cx.emit(CommitDialogEvent::Cancel);
                     }
                 } else if event.keystroke.key == "tab" && !this.busy {
-                    let mut handles = Vec::new();
+                    let mut handles = vec![this.editor.read(cx).focus_handle.clone()];
                     if this.available() {
-                        handles.push(this.editor.read(cx).focus_handle.clone());
                         handles.push(this.push_focus.clone());
                     }
                     if this.available() && this.draft.as_ref().is_some_and(|draft| draft.can_amend)
@@ -254,6 +266,10 @@ impl Render for CommitDialog {
     }
 }
 
+fn initial_message(current: &str, default: &str, edited: bool, composing: bool) -> Option<String> {
+    (!edited && !composing && current.is_empty()).then(|| default.to_owned())
+}
+
 fn switch_message(
     amend: &mut bool,
     normal: &mut String,
@@ -274,6 +290,45 @@ fn switch_message(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_draft_preserves_typed_deleted_and_composing_messages() {
+        for (current, edited, composing) in [
+            ("작성 중인 메시지", true, false),
+            ("", true, false),
+            ("ㅎ", false, true),
+            ("", false, true),
+            ("아직 변경 이벤트가 반영되지 않은 입력", false, false),
+        ] {
+            assert_eq!(
+                super::initial_message(current, "병합 기본 메시지", edited, composing),
+                None
+            );
+        }
+        assert_eq!(
+            super::initial_message("", "병합 기본 메시지", false, false),
+            Some("병합 기본 메시지".into())
+        );
+        assert_eq!(
+            super::initial_message("", "", false, false),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn early_message_survives_late_default_and_amend_roundtrip() {
+        let mut current = "조회 완료 전에 쓴 메시지".to_owned();
+        if let Some(message) = super::initial_message(&current, "기본 메시지", true, false) {
+            current = message;
+        }
+        let mut normal = current.clone();
+        let mut amended = "이전 커밋 메시지".to_owned();
+        let mut amend = false;
+        current = super::switch_message(&mut amend, &mut normal, &mut amended, current);
+        assert_eq!(current, "이전 커밋 메시지");
+        current = super::switch_message(&mut amend, &mut normal, &mut amended, current);
+        assert_eq!(current, "조회 완료 전에 쓴 메시지");
+    }
+
     #[test]
     fn amend_toggle_preserves_both_message_drafts() {
         let mut amend = false;

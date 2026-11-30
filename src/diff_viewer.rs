@@ -36,10 +36,6 @@ const COMMANDS: [(&str, &str, &str); 11] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewerTarget {
-    Files {
-        root: PathBuf,
-        files: Vec<FileChange>,
-    },
     File {
         root: PathBuf,
         file: FileChange,
@@ -58,7 +54,6 @@ pub enum ViewerTarget {
 impl ViewerTarget {
     fn header_title(&self) -> &str {
         let title = match self {
-            Self::Files { .. } => "선택한 파일",
             Self::File { file, .. } => file.label.as_str(),
             Self::Detail { .. } => "커밋상세",
             Self::Text { title, .. } => title.as_str(),
@@ -71,26 +66,7 @@ impl ViewerTarget {
     }
 
     fn details(&self) -> bool {
-        !matches!(self, Self::File { .. } | Self::Files { .. })
-    }
-    fn file_targets(&self) -> Option<Vec<Self>> {
-        let Self::Files { root, files } = self else {
-            return None;
-        };
-        Some(
-            files
-                .iter()
-                .map(|file| Self::File {
-                    root: root.clone(),
-                    file: file.clone(),
-                    historical: false,
-                })
-                .collect(),
-        )
-    }
-    fn same_file(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::File {root: a, file: left, ..}, Self::File {root: b, file: right, ..})
-            if a == b && left.path == right.path && left.staged == right.staged)
+        !matches!(self, Self::File { .. })
     }
     fn same_worktree_file(&self, other: &Self) -> bool {
         matches!((self, other),
@@ -108,7 +84,6 @@ impl ViewerTarget {
         encoding: crate::text_encoding::TextEncoding,
     ) -> anyhow::Result<(Diff, Option<FileChange>)> {
         match self {
-            Self::Files { .. } => anyhow::bail!("여러 파일은 파일별로 조회해야 합니다."),
             Self::File {
                 root,
                 file,
@@ -308,12 +283,6 @@ pub struct ViewerChanged {
 impl EventEmitter<ViewerChanged> for DiffViewer {}
 
 #[derive(Clone)]
-struct ViewerWriteFailed {
-    message: String,
-}
-impl EventEmitter<ViewerWriteFailed> for DiffViewer {}
-
-#[derive(Clone)]
 pub struct ViewerDiscardRequest {
     view: WeakEntity<DiffViewer>,
     generation: u64,
@@ -422,16 +391,6 @@ impl KeySettings {
     }
 }
 
-struct FileViewer {
-    target: ViewerTarget,
-    view: Entity<DiffViewer>,
-    active: bool,
-    _events: Subscription,
-    _discard: Subscription,
-    _errors: Subscription,
-    _observer: Subscription,
-}
-
 struct CheckMenuRequest {
     generation: u64,
     rows: std::ops::Range<usize>,
@@ -456,8 +415,6 @@ enum ViewerMutation {
 
 pub struct DiffViewer {
     reads: crate::backend::ReadSlot,
-    file_viewers: Vec<FileViewer>,
-    hide_header: bool,
     encoding: crate::text_encoding::TextEncoding,
     encoding_subscription: Option<Subscription>,
     target: Option<ViewerTarget>,
@@ -494,8 +451,6 @@ impl DiffViewer {
         .detach();
         Self {
             reads: crate::backend::ReadSlot::default(),
-            file_viewers: Vec::new(),
-            hide_header: false,
             encoding: crate::text_encoding::TextEncoding::current(cx),
             encoding_subscription: None,
             target: None,
@@ -520,26 +475,16 @@ impl DiffViewer {
             key_editors: None,
         }
     }
-    pub fn worktree_write_pending(&self, cx: &App) -> bool {
+    pub fn worktree_write_pending(&self, _cx: &App) -> bool {
         matches!(self.mutation, Some(ViewerMutation::StageOrDiscard))
-            || self.file_viewers.iter().any(|child| {
-                child.view.read(cx).worktree_write_pending(cx)
-            })
     }
 
-    pub fn conflict_write_pending(&self, cx: &App) -> bool {
+    pub fn conflict_write_pending(&self, _cx: &App) -> bool {
         matches!(self.mutation, Some(ViewerMutation::ResolveConflict))
-            || self.file_viewers.iter().any(|child| {
-                child.view.read(cx).conflict_write_pending(cx)
-            })
     }
 
-    pub fn is_busy(&self, cx: &App) -> bool {
+    pub fn is_busy(&self, _cx: &App) -> bool {
         self.mutation.is_some()
-            || self
-                .file_viewers
-                .iter()
-                .any(|child| child.view.read(cx).is_busy(cx))
     }
 
     pub fn set_interactive(&mut self, enabled: bool) {
@@ -553,10 +498,6 @@ impl DiffViewer {
         self.scroll.cancel_drag();
     }
     pub fn deactivate(&mut self, cx: &mut Context<Self>) {
-        for child in &mut self.file_viewers {
-            child.active = false;
-            child.view.update(cx, |view, cx| view.deactivate(cx));
-        }
         self.reads.cancel();
         self.list_loading.reset();
         if self.target.is_none() && !self.dragging && !self.loading {
@@ -595,11 +536,12 @@ impl DiffViewer {
         }
         self.reads.cancel();
         self.list_loading.reset();
-        let preserve_scroll = force && self.encoding == encoding && self.target.as_ref().is_some_and(|previous| {
-            previous.same_worktree_file(&target)
-                || matches!((previous, &target), (ViewerTarget::Files { root: a, .. },
-                    ViewerTarget::Files { root: b, .. }) if a == b)
-        });
+        let preserve_scroll = force
+            && self.encoding == encoding
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|previous| previous.same_worktree_file(&target));
         self.retaining_content = prepare_content_transition(
             &mut self.data, self.target.as_ref(), &target, self.encoding == encoding,
         );
@@ -616,77 +558,6 @@ impl DiffViewer {
             self.width = None;
             self.scroll.reset_for_content();
         }
-        for child in &mut self.file_viewers {
-            child.active = false;
-        }
-        if let Some(targets) = target.file_targets() {
-            for file_target in &targets {
-                let position = self
-                    .file_viewers
-                    .iter()
-                    .position(|child| child.target.same_file(file_target))
-                    .or_else(|| {
-                        if !force {
-                            return None;
-                        }
-                        self.file_viewers.iter().position(|child| {
-                            !child.active
-                                && child.target.same_worktree_file(file_target)
-                                && !targets.iter().any(|target| child.target.same_file(target))
-                        })
-                    });
-                let position = position.unwrap_or_else(|| {
-                    let view = cx.new(Self::new);
-                    let events = cx.subscribe(&view, |_, _, event: &ViewerChanged, cx| {
-                        cx.emit(event.clone())
-                    });
-                    let discard = cx.subscribe(&view, |_, _, event: &ViewerDiscardRequest, cx| {
-                        cx.emit(event.clone())
-                    });
-                    let errors =
-                        cx.subscribe(&view, |this, view, event: &ViewerWriteFailed, cx| {
-                            if this.file_viewers.iter().any(|child| {
-                                child.view.entity_id() == view.entity_id() && !child.active
-                            }) {
-                                this.error = Some(event.message.clone());
-                            }
-                            cx.notify();
-                        });
-                    let observer = cx.observe(&view, |_, _, cx| cx.notify());
-                    self.file_viewers.push(FileViewer {
-                        target: file_target.clone(),
-                        view,
-                        active: false,
-                        _events: events,
-                        _discard: discard,
-                        _errors: errors,
-                        _observer: observer,
-                    });
-                    self.file_viewers.len() - 1
-                });
-                let child = &mut self.file_viewers[position];
-                child.active = true;
-                child.target = file_target.clone();
-                child.view.update(cx, |view, cx| {
-                    view.hide_header = true;
-                    view.set_interactive(self.interactive);
-                    view.load_target(file_target.clone(), force, window, cx);
-                });
-            }
-            self.file_viewers.sort_by_key(|child| {
-                targets
-                    .iter()
-                    .position(|target| child.target.same_file(target))
-                    .unwrap_or(usize::MAX)
-            });
-            self.file_viewers
-                .retain(|child| child.active || child.view.read(cx).is_busy(cx));
-            self.loading = false;
-            cx.notify();
-            return;
-        }
-        self.file_viewers
-            .retain(|child| child.view.read(cx).is_busy(cx));
         if matches!(target, ViewerTarget::Text { .. }) {
             self.data = target
                 .load_with_encoding(encoding)
@@ -960,7 +831,6 @@ impl DiffViewer {
         self.error = None;
         cx.notify();
         let original = root.clone();
-        let target = self.target.clone();
         let task = crate::backend::spawn(cx.background_executor(), move || work(&root));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -973,12 +843,6 @@ impl DiffViewer {
                             "{}: 변경을 적용하지 못했습니다: {error:#}",
                             crate::path_display::display_path(&original)
                         ));
-                        let title = target
-                            .as_ref()
-                            .map_or("Diff Viewer", ViewerTarget::header_title);
-                        cx.emit(ViewerWriteFailed {
-                            message: format!("{title}: {}", this.error.as_ref().unwrap()),
-                        });
                     }
                 }
                 cx.notify();
@@ -1348,94 +1212,6 @@ impl DiffViewer {
         .size_full()
     }
 
-    fn render_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.is_busy(cx);
-        for child in &self.file_viewers {
-            let own_busy = child.view.read(cx).is_busy(cx);
-            child.view.update(cx, |view, _| {
-                view.set_interactive(self.interactive && child.active && (!busy || own_busy))
-            });
-        }
-        let sections = self
-            .file_viewers
-            .iter()
-            .filter(|child| child.active)
-            .map(|child| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .h(px(440.))
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .min_h_0()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(child.view.clone())
-            });
-        div()
-            .id("multi-file-viewer")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(rgb(PANEL))
-            .track_focus(&self.focus)
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, _| {
-                if event.button == MouseButton::Left && this.interactive {
-                    this.focus.focus(window);
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(36.))
-                    .px_5()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .text_color(rgb(TEXT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "선택한 파일 {}개",
-                                self.file_viewers
-                                    .iter()
-                                    .filter(|child| child.active)
-                                    .count()
-                            )),
-                    ),
-            )
-            .when_some(self.error.clone(), |panel, error| {
-                panel.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_size(px(12.))
-                        .text_color(rgb(DELETE_TEXT))
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .id("multi-file-stack")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(sections),
-            )
-    }
-
     fn empty_eof_row(&self, cx: &Context<Self>) -> Div {
         let view = cx.weak_entity();
         let horizontal = self.scroll.horizontal.clone();
@@ -1667,14 +1443,6 @@ impl Render for DiffViewer {
             ];
         }
 
-        self.file_viewers
-            .retain(|child| child.active || child.view.read(cx).is_busy(cx));
-        if matches!(self.target, Some(ViewerTarget::Files { .. })) {
-            return self.render_files(cx).into_any_element();
-        }
-        for child in &self.file_viewers {
-            child.view.update(cx, |view, _| view.set_interactive(false));
-        }
         self.scroll
             .set_suspended(self.key_editors.is_some() || !self.interactive);
         if self.width.is_none() && !self.loading {
@@ -1751,27 +1519,25 @@ impl Render for DiffViewer {
                 .absolute()
                 .size_full(),
             )
-            .when(!self.hide_header, |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(36.))
-                        .px_5()
-                        .gap_3()
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(rgb(LINE))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(36.))
+                    .px_5()
+                    .gap_3()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    ),
+            )
             .when(partial, |panel| {
                 panel.child(
                     div()
@@ -2590,42 +2356,6 @@ mod tests {
         assert!(ViewerKeys::validate(&entries).is_err());
         assert!(ViewerKeys::validate(&entries[..2]).is_err());
     }
-    #[test]
-    fn multiple_file_targets_keep_order_stage_and_independent_identity() {
-        let file = super::FileChange {
-            path: b"same.txt".to_vec(),
-            label: "same.txt".into(),
-            status: "M".into(),
-            staged: true,
-            before: crate::diff_model::Content::Empty,
-            after: crate::diff_model::Content::Empty,
-        };
-        let mut unstaged = file.clone();
-        unstaged.staged = false;
-        let target = ViewerTarget::Files {
-            root: "repository".into(),
-            files: vec![file.clone(), unstaged.clone()],
-        };
-        let targets = target.file_targets().unwrap();
-        assert_eq!(targets.len(), 2);
-        assert!(!target.details());
-        assert!(
-            matches!(&targets[0], ViewerTarget::File { file: source, historical: false, .. } if source == &file)
-        );
-        assert!(
-            matches!(&targets[1], ViewerTarget::File { file: source, historical: false, .. } if source == &unstaged)
-        );
-        assert!(!targets[0].same_file(&targets[1]));
-        assert!(targets[0].same_file(&targets[0]));
-        let other = ViewerTarget::File {
-            root: "other".into(),
-            file,
-            historical: false,
-        };
-        assert!(!targets[0].same_file(&other));
-        assert!(targets[0].file_targets().is_none());
-    }
-
     #[test]
     fn whitespace_decorations_keep_original_unicode_tab_positions_and_copy() {
         let raw = "한 \t끝  ";

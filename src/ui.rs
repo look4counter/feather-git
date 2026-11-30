@@ -1852,6 +1852,10 @@ impl Workspace {
         self.projects[self.project].work_state = result.work_state.unwrap_or_else(|error| {
             repository::RepositoryWorkState { error: Some(error), ..Default::default() }
         });
+        let active_file = self.viewer_files.as_ref().ok().and_then(|files| {
+            let index = self.file_selection.selected(files.len())?;
+            Some((files[index].path.clone(), files[index].staged))
+        });
         self.viewer_files = result.files;
         if self.file_history {
             self.history_files = result.displayed_files;
@@ -1868,6 +1872,17 @@ impl Workspace {
                     .position(|file| &file.path == path && file.staged == *staged)
             });
             self.file_selection.restore(rows, files.len());
+            if let Some((path, staged)) = active_file {
+                let restored = files
+                    .iter()
+                    .position(|file| file.path == path && file.staged == staged)
+                    .is_some_and(|index| self.file_selection.set_active(index));
+                if !restored {
+                    files.iter().enumerate().any(|(index, file)| {
+                        file.path == path && self.file_selection.set_active(index)
+                    });
+                }
+            }
         } else {
             self.file_selection.clear();
         }
@@ -5807,22 +5822,6 @@ impl Workspace {
     }
     fn viewer_target(&self) -> ViewerTarget {
         let project = &self.projects[self.project];
-        if !self.file_history
-            && let (Some(root), Ok(files)) = (&project.path, &self.viewer_files)
-        {
-            let selected: Vec<_> = self
-                .file_selection
-                .indices(files.len())
-                .into_iter()
-                .map(|index| files[index].clone())
-                .collect();
-            if selected.len() > 1 {
-                return ViewerTarget::Files {
-                    root: root.clone(),
-                    files: selected,
-                };
-            }
-        }
         if let Some(index) = self.file_selection.selected(self.changed_files().len())
             && let (Some(root), Ok(files)) = (&project.path, &self.viewer_files)
             && let Some(file) = files.get(index)
@@ -5990,7 +5989,11 @@ impl Workspace {
             return false;
         }
         let count = self.changed_files().len();
+        let active = self.file_selection.selected(count);
         self.file_selection.restore(0..count, count);
+        if let Some(index) = active {
+            self.file_selection.set_active(index);
+        }
         true
     }
 
@@ -8476,7 +8479,7 @@ mod tab_tests {
     fn select_all_worktree_files_handles_repeated_empty_and_blocked_states() {
         let (_repos, mut state) = workspace_with_repositories();
         let template = state.viewer_files.as_ref().unwrap()[0].clone();
-        let files: Vec<_> = (0..100).map(|index| {
+        let files: Vec<_> = (0..2938).map(|index| {
             let mut file = template.clone();
             file.path = format!("file-{index}.txt").into_bytes();
             file.label = format!("file-{index}.txt");
@@ -8487,14 +8490,13 @@ mod tab_tests {
         state.viewer_files = Ok(files.clone());
         state.file_selection.select(3, files.len());
         let count = state.changed_files().len();
-        assert_eq!(count, 100);
+        assert_eq!(count, 2938);
         assert!(state.select_all_worktree_files());
         assert_eq!(state.file_selection.indices(count), (0..count).collect::<Vec<_>>());
-        let ViewerTarget::Files { files: targets, .. } = state.viewer_target() else {
-            panic!("다중 파일 뷰어로 연결되어야 합니다.");
-        };
-        assert_eq!(targets, files);
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == files[3]));
+        assert_eq!(state.selected_stage_requests().unwrap().1, files);
         assert!(state.select_all_worktree_files());
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == files[3]));
         let before = state.file_selection.clone();
         state.file_history = true;
         assert!(!state.select_all_worktree_files());
@@ -8511,6 +8513,10 @@ mod tab_tests {
         state.viewer_files = Err("읽기 실패".into());
         assert!(!state.select_all_worktree_files());
         assert_eq!(state.file_selection, before);
+        state.viewer_files = Ok(files.clone());
+        state.file_selection.clear();
+        assert!(state.select_all_worktree_files());
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == files[count - 1]));
         state.viewer_files = Ok(Vec::new());
         state.projects[state.project].files.clear();
         assert!(state.select_all_worktree_files());
@@ -8518,7 +8524,7 @@ mod tab_tests {
     }
 
     #[test]
-    fn worktree_modifier_selection_drives_multiple_targets_and_restores_identities() {
+    fn worktree_modifier_selection_shows_active_file_and_restores_identities() {
         let (_repos, mut state) = workspace_with_repositories();
         let project = state.project;
         let template = state.viewer_files.as_ref().unwrap()[0].clone();
@@ -8546,12 +8552,13 @@ mod tab_tests {
         assert!(state.select_file_list_row_with_modifiers(project, revision, false, 1, plain));
         assert!(state.select_file_list_row_with_modifiers(project, revision, false, 4, shift));
         assert_eq!(state.file_selection.indices(6), [1, 2, 3, 4]);
-        let ViewerTarget::Files { files: targets, .. } = state.viewer_target() else {
-            panic!("다중 파일 대상이어야 합니다.");
-        };
-        assert_eq!(targets, files[1..5]);
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == files[4]));
+        state.select_file_list_row_with_modifiers(project, revision, false, 0, ctrl);
         state.select_file_list_row_with_modifiers(project, revision, false, 2, ctrl);
-        assert_eq!(state.file_selection.indices(6), [1, 3, 4]);
+        assert_eq!(state.file_selection.indices(6), [0, 1, 3, 4]);
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == files[0]));
+        state.select_file_list_row_with_modifiers(project, revision, false, 0, ctrl);
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == files[4]));
         let before = state.file_selection.clone();
         assert!(!state.select_file_list_row_with_modifiers(
             project,
@@ -8596,12 +8603,9 @@ mod tab_tests {
             request
         }));
         assert_eq!(state.file_selection.indices(6), [1, 4]);
-        let ViewerTarget::Files { files: targets, .. } = state.viewer_target() else {
-            panic!("다중 선택이 복원되어야 합니다.");
-        };
         let mut staged = files[4].clone();
         staged.staged = true;
-        assert_eq!(targets, [staged, files[1].clone()]);
+        assert!(matches!(state.viewer_target(), ViewerTarget::File { file, .. } if file == staged));
 
         let root = state.projects[project].path.clone().unwrap();
         state.viewer_changed(&ViewerChanged { root });

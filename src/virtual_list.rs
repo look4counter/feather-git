@@ -962,14 +962,23 @@ impl MultiSelection {
             }
             self.indices.extend(anchor.min(index)..=anchor.max(index));
             self.anchor = Some(anchor);
+            self.active = Some(index);
         } else {
-            if !self.indices.insert(index) {
+            if self.indices.insert(index) {
+                self.active = Some(index);
+            } else {
                 self.indices.remove(&index);
             }
             self.anchor = Some(index);
         }
-        self.active = Some(index);
         *self != before
+    }
+    pub fn set_active(&mut self, index: usize) -> bool {
+        if !self.indices.contains(&index) {
+            return false;
+        }
+        self.active = Some(index);
+        true
     }
     pub fn restore(&mut self, rows: impl IntoIterator<Item = usize>, count: usize) {
         self.indices = rows.into_iter().filter(|row| *row < count).collect();

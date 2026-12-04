@@ -13,7 +13,10 @@ use crate::repository::{self, ChangedFile, Operation, Project, ReferenceKind, Re
 use crate::repository_dialog::{DialogActivity, DialogEvent, RepositoryDialog};
 use crate::session::{self, RepositoryEntry, Session};
 use crate::theme::*;
-use crate::virtual_list::{ListLoading, ListScrollHandle, SingleSelection, multi_virtual_list, panel_message};
+use crate::virtual_list::{
+    ListLoading, ListScrollHandle, ROW_HEIGHT, SingleSelection, multi_virtual_list, panel_message,
+    virtual_list,
+};
 use crate::workspace_backend::{
     self, PanelRequest, PanelResult, ReferenceRequest, RepositoryListRequest, RepositoryListResult,
     RestoredWorkspace, SessionWriter,
@@ -120,6 +123,7 @@ struct DiscardPrompt {
     project: usize,
     root: std::path::PathBuf,
     preview: diff_git::DiscardPreview,
+    scroll: ListScrollHandle,
 }
 
 pub struct Workspace {
@@ -6141,6 +6145,7 @@ impl Workspace {
                             project,
                             root: owner,
                             preview,
+                            scroll: ListScrollHandle::default(),
                         });
                     }
                     Err(error) => this.show_alert("변경사항 폐기 준비 실패", &error, window, cx),
@@ -6245,10 +6250,45 @@ impl Workspace {
             )
         } else {
             let prompt = self.discard_prompt.as_ref()?;
-            ("변경사항을 폐기할까요?", div().flex().flex_col().gap_3()
-                .child(format!("선택한 {}개 파일의 스테이지된 변경과 미스테이지 변경을 모두 폐기합니다.", prompt.preview.labels.len()))
-                .child(label("마지막 커밋(HEAD)으로 복원하고 신규 파일은 삭제합니다. 이 작업은 되돌릴 수 없습니다."))
-                .child(div().id("discard-file-list").max_h(px(240.)).overflow_y_scroll().children(prompt.preview.labels.iter().map(|name| div().child(name.clone())))))
+            let count = prompt.preview.labels.len();
+            let list = virtual_list(
+                "discard-file-list",
+                count,
+                None,
+                PANEL,
+                cx.processor(|this, range: std::ops::Range<usize>, _, _| {
+                    this.discard_prompt
+                        .as_ref()
+                        .and_then(|prompt| prompt.preview.labels.get(range))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|name| div().truncate().child(name.clone()))
+                        .collect()
+                }),
+                |_, _, _| {},
+            )
+            .keyboard_selection(false)
+            .scroll_handle(prompt.scroll.clone());
+            (
+                "변경사항을 폐기할까요?",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(format!(
+                        "선택한 {count}개 파일의 스테이지된 변경과 미스테이지 변경을 모두 폐기합니다."
+                    ))
+                    .child(label(
+                        "마지막 커밋(HEAD)으로 복원하고 신규 파일은 삭제합니다. 이 작업은 되돌릴 수 없습니다.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .h(px(count.min(10) as f32 * ROW_HEIGHT))
+                            .child(list),
+                    ),
+            )
         };
         let button = |id: &'static str, text: &'static str, confirm, cx: &mut Context<Self>| {
             crate::dialog::button(id, text, confirm, true).on_click(cx.listener(
@@ -8900,6 +8940,7 @@ mod tab_tests {
             project,
             root: root.clone(),
             preview: prepare(),
+            scroll: ListScrollHandle::default(),
         });
         assert!(state.repository_busy());
         assert!(!state.global_progress_visible());
@@ -8916,6 +8957,7 @@ mod tab_tests {
             project,
             root: root.clone(),
             preview: prepare(),
+            scroll: ListScrollHandle::default(),
         });
         state.project += 1;
         assert!(state.take_discard_choice(true).is_none());
@@ -8924,6 +8966,7 @@ mod tab_tests {
             project,
             root: root.clone(),
             preview: prepare(),
+            scroll: ListScrollHandle::default(),
         });
         assert!(state.take_discard_choice(true).is_some());
         assert!(state.take_discard_choice(true).is_none());

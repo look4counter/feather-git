@@ -23,6 +23,8 @@ use crate::workspace_backend::{
 };
 use gpui::{Context, Div, Window, div, prelude::*, px, relative, rgb};
 use std::{cell::Cell, collections::HashMap, rc::Rc, time::Instant};
+
+const AUTO_FETCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 struct ReferenceDeletePrompt {
     project: usize,
     path: std::path::PathBuf,
@@ -184,6 +186,8 @@ pub struct Workspace {
     commit_revision: u64,
     selected_sync_mode: repository::SyncMode,
     sync_busy: bool,
+    auto_fetch_timer: Option<gpui::Task<()>>,
+    auto_fetch_running: bool,
     sync_operation: Option<&'static str>,
     sync_revision: u64,
     reference_delete: Option<ReferenceDeletePrompt>,
@@ -330,6 +334,8 @@ impl Default for Workspace {
             commit_revision: 0,
             selected_sync_mode: repository::SyncMode::Merge,
             sync_busy: false,
+            auto_fetch_timer: None,
+            auto_fetch_running: false,
             sync_operation: None,
             sync_revision: 0,
             reference_delete: None,
@@ -2876,11 +2882,81 @@ impl Workspace {
     }
     fn sync_available(&self, cx: &gpui::App) -> bool {
         self.footer_directory().is_some()
+            && !self.auto_fetch_running
             && !self.footer_actions_blocked()
             && !self
                 .viewer
                 .as_ref()
                 .is_some_and(|viewer| viewer.read(cx).is_busy(cx))
+    }
+
+    fn schedule_auto_fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auto_fetch_timer.is_some() {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        self.auto_fetch_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                executor.timer(AUTO_FETCH_INTERVAL).await;
+                let Ok(request) = this.update_in(cx, |state, window, cx| {
+                    if !window.is_window_active() || !state.sync_available(cx) {
+                        return None;
+                    }
+                    let request = state.auto_fetch_request()?;
+                    state.auto_fetch_running = true;
+                    cx.notify();
+                    Some(request)
+                }) else {
+                    break;
+                };
+                let Some(request) = request else {
+                    continue;
+                };
+                let result = crate::backend::spawn(&executor, move || request.execute()).await;
+                if this
+                    .update_in(cx, |state, _, cx| {
+                        state.finish_auto_fetch(result);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn auto_fetch_request(&self) -> Option<workspace_backend::SyncRequest> {
+        let project = self.projects.get(self.project)?;
+        if project.remote_names.is_empty() {
+            return None;
+        }
+        Some(workspace_backend::SyncRequest {
+            revision: self.sync_revision,
+            project: self.project,
+            path: self.footer_directory()?,
+            name: project.name.clone(),
+            mode: repository::SyncMode::Fetch,
+        })
+    }
+
+    fn finish_auto_fetch(&mut self, result: workspace_backend::SyncResult) {
+        self.auto_fetch_running = false;
+        let request = result.request;
+        if result.outcome.is_err()
+            || request.revision != self.sync_revision
+            || request.project != self.project
+            || self.footer_directory().as_ref() != Some(&request.path)
+        {
+            return;
+        }
+        let Ok((refreshed, _)) = result.refreshed else {
+            return;
+        };
+        let project = &mut self.projects[self.project];
+        if refreshed.head == project.head && refreshed.branch == project.branch {
+            project.upstream_commit_counts = refreshed.upstream_commit_counts;
+        }
     }
     fn choose_sync_mode(&mut self, mode: repository::SyncMode) -> bool {
         if !repository::SyncMode::OPTIONS.contains(&mode) || self.footer_actions_blocked() {
@@ -3983,6 +4059,7 @@ impl Workspace {
         let execute_owner = cx.weak_entity();
         let select_owner = cx.weak_entity();
         let enabled = self.footer_directory().is_some() && self.chrome_actions_enabled(cx);
+        let commit_counts = self.projects.get(self.project).and_then(|project| project.upstream_commit_counts);
         let selected = repository::SyncMode::OPTIONS
             .iter()
             .position(|mode| *mode == self.selected_sync_mode)
@@ -4026,6 +4103,7 @@ impl Workspace {
                 .enabled(self.sync_available(cx))
                 .appearance_enabled(enabled)
                 .busy(self.sync_busy)
+                .commit_count(commit_counts.map(|(_, behind)| behind).filter(|&count| count > 0))
                 .on_execute(move |window, cx| {
                     let _ = execute_owner.update(cx, |this, cx| {
                         this.start_sync(this.selected_sync_mode, window, cx)
@@ -4047,7 +4125,11 @@ impl Workspace {
                     "push-button",
                     "Push",
                     crate::split_button::push_icon(),
-                    enabled,
+                    enabled && !self.auto_fetch_running,
+                )
+                .when_some(
+                    commit_counts.map(|(ahead, _)| ahead).filter(|&count| count > 0),
+                    |button, count| button.child(crate::split_button::commit_count_badge(count)),
                 )
                 .rounded_md()
                 .overflow_hidden()
@@ -6722,6 +6804,7 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.schedule_auto_fetch(_window, cx);
         #[cfg(windows)]
         self.update_worktree_watch(cx);
         self.dispatch_pending(_window, cx);
@@ -10856,6 +10939,59 @@ mod footer_action_tests {
         assert_eq!(restored.selected_sync_mode, repository::SyncMode::FastForwardOnly);
         assert_eq!(restored.sync_revision, 0);
     }
+    #[test]
+    fn auto_fetch_only_updates_counts_for_the_current_branch() {
+        let path = std::path::PathBuf::from("D:/auto-fetch-test");
+        let project = Project {
+            path: Some(path),
+            branch: "main".into(),
+            head: Some("head".into()),
+            remote_names: vec!["origin".into()],
+            upstream_commit_counts: Some((0, 0)),
+            ..Default::default()
+        };
+        let mut state = Workspace {
+            projects: vec![project.clone()],
+            open_projects: vec![0],
+            start_tab_active: false,
+            commit: 3,
+            ..Default::default()
+        };
+        let request = state.auto_fetch_request().unwrap();
+        assert_eq!(request.mode, repository::SyncMode::Fetch);
+        assert_eq!(AUTO_FETCH_INTERVAL.as_secs(), 300);
+        let mut refreshed = project;
+        refreshed.upstream_commit_counts = Some((1, 2));
+        let result = |outcome, refreshed| workspace_backend::SyncResult {
+            request: request.clone(),
+            outcome,
+            refreshed: Ok((refreshed, PreparedHistory::new(&[]))),
+            conflict_paths: Vec::new(),
+        };
+
+        state.auto_fetch_running = true;
+        assert!(!state.global_progress_visible());
+        state.finish_auto_fetch(result(Err("offline".into()), refreshed.clone()));
+        assert!(!state.auto_fetch_running);
+        assert_eq!(state.projects[0].upstream_commit_counts, Some((0, 0)));
+
+        state.projects[0].branch = "topic".into();
+        state.finish_auto_fetch(result(Ok(()), refreshed.clone()));
+        assert_eq!(state.projects[0].upstream_commit_counts, Some((0, 0)));
+        state.projects[0].branch = "main".into();
+        state.start_tab_active = true;
+        assert!(state.auto_fetch_request().is_none());
+        state.finish_auto_fetch(result(Ok(()), refreshed.clone()));
+        assert_eq!(state.projects[0].upstream_commit_counts, Some((0, 0)));
+
+        state.start_tab_active = false;
+        state.finish_auto_fetch(result(Ok(()), refreshed));
+        assert_eq!(state.projects[0].upstream_commit_counts, Some((1, 2)));
+        assert_eq!(state.commit, 3);
+        state.projects[0].remote_names.clear();
+        assert!(state.auto_fetch_request().is_none());
+    }
+
     #[test]
     fn sync_keeps_the_actual_head_selected_when_remote_commits_precede_it() {
         let path = std::path::PathBuf::from("D:/sync-test");

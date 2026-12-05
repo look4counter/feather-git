@@ -19,6 +19,7 @@ pub struct SplitButton {
     enabled: bool,
     appearance_enabled: Option<bool>,
     busy: bool,
+    commit_count: Option<usize>,
     execute: Option<Execute>,
     select: Option<Select>,
 }
@@ -39,6 +40,7 @@ impl SplitButton {
             enabled: true,
             appearance_enabled: None,
             busy: false,
+            commit_count: None,
             execute: None,
             select: None,
         }
@@ -53,6 +55,10 @@ impl SplitButton {
     }
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
+        self
+    }
+    pub fn commit_count(mut self, count: Option<usize>) -> Self {
+        self.commit_count = count;
         self
     }
     pub fn on_execute(mut self, action: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -101,6 +107,9 @@ impl RenderOnce for SplitButton {
             )
             .child(
                 toolbar_action("split-button-execute", self.label, self.icon, can_execute)
+                    .when_some(self.commit_count, |button, count| {
+                        button.child(commit_count_badge(count))
+                    })
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         if can_execute && let Some(execute) = &execute {
@@ -185,6 +194,7 @@ pub fn toolbar_action(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .h(px(52.))
         .w(px(56.))
         .flex()
@@ -203,6 +213,34 @@ pub fn toolbar_action(
                 .child(label.into()),
         )
 }
+
+fn compact_commit_count(count: usize) -> String {
+    if count < 1000 {
+        return count.to_string();
+    }
+    let thousands = count / 1000;
+    let tenths = count % 1000 / 100;
+    if tenths == 0 {
+        format!("{thousands}K")
+    } else {
+        format!("{thousands}.{tenths}K")
+    }
+}
+
+pub fn commit_count_badge(count: usize) -> Div {
+    div()
+        .absolute()
+        .top(px(2.))
+        .right(px(2.))
+        .px(px(3.))
+        .rounded_md()
+        .bg(rgb(SELECTED))
+        .text_color(rgb(TEXT))
+        .text_size(px(10.))
+        .line_height(px(13.))
+        .child(compact_commit_count(count))
+}
+
 pub fn commit_icon() -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -311,4 +349,22 @@ pub fn stash_icon() -> impl IntoElement {
     )
     .size(px(20.))
     .flex_shrink_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_commit_count;
+
+    #[test]
+    fn compact_commit_count_formats_thousands() {
+        for (count, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1K"),
+            (1500, "1.5K"),
+            (12000, "12K"),
+        ] {
+            assert_eq!(compact_commit_count(count), expected);
+        }
+    }
 }

@@ -114,6 +114,7 @@ pub struct Project {
     pub head: Option<String>,
     pub branches: Vec<String>,
     pub branch_upstreams: std::collections::BTreeMap<String, String>,
+    pub upstream_commit_counts: Option<(usize, usize)>,
     pub remotes: Vec<String>,
     pub remote_names: Vec<String>,
     pub commits: Vec<Commit>,
@@ -713,6 +714,19 @@ pub fn remote_branch_label<'a>(label: &'a str, remote_names: &[String]) -> &'a s
         .unwrap_or(label)
 }
 
+fn upstream_commit_counts(repo: &Repository, head: &git2::Reference<'_>) -> Option<(usize, usize)> {
+    if !head.is_branch() {
+        return None;
+    }
+    let upstream = repo.branch_upstream_name(head.name().ok()?).ok()?;
+    let upstream = upstream.as_str().ok()?;
+    if !upstream.starts_with("refs/remotes/") {
+        return None;
+    }
+    let remote = repo.refname_to_id(upstream).ok()?;
+    repo.graph_ahead_behind(head.target()?, remote).ok()
+}
+
 fn snapshot_with_target(path: &Path, name: &str, target: Option<git2::Oid>) -> Result<Project> {
     let repo = open_exact(path)?;
     let root = repo
@@ -755,6 +769,7 @@ fn snapshot_with_target(path: &Path, name: &str, target: Option<git2::Oid>) -> R
         workdir: repo.workdir().map(Path::canonicalize).transpose()?,
         branch,
         head: head_id,
+        upstream_commit_counts: head.as_ref().and_then(|head| upstream_commit_counts(&repo, head)),
         ..Default::default()
     };
     let mut remote_names = Vec::new();
@@ -912,6 +927,42 @@ mod tests {
         ] {
             assert_eq!(remote_branch_label(full, &remotes), expected);
         }
+    }
+
+    #[test]
+    fn upstream_commit_counts_follow_current_tracking_reference() {
+        let dir = tempdir();
+        seed(dir.path());
+        let repo = Repository::open(dir.path()).unwrap();
+        let head = repo.head().unwrap();
+        let base = head.peel_to_commit().unwrap();
+        let tree = base.tree().unwrap();
+        let sig = git2::Signature::now("Tester", "test@example.invalid").unwrap();
+        let tracking = "refs/remotes/origin/different";
+        let counts = || snapshot(dir.path(), "fixture").unwrap().upstream_commit_counts;
+
+        assert_eq!(counts(), None);
+        repo.remote("origin", dir.path().to_str().unwrap()).unwrap();
+        repo.reference(tracking, base.id(), true, "fixture").unwrap();
+        repo.find_branch(head.shorthand().unwrap(), git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some("origin/different"))
+            .unwrap();
+        assert_eq!(counts(), Some((0, 0)));
+
+        let local = repo.commit(Some("HEAD"), &sig, &sig, "local", &tree, &[&base]).unwrap();
+        assert_eq!(counts(), Some((1, 0)));
+        let remote_first = repo.commit(None, &sig, &sig, "remote first", &tree, &[&base]).unwrap();
+        let remote_parent = repo.find_commit(remote_first).unwrap();
+        let remote = repo.commit(None, &sig, &sig, "remote second", &tree, &[&remote_parent]).unwrap();
+        repo.reference(tracking, remote, true, "fixture").unwrap();
+        assert_eq!(counts(), Some((1, 2)));
+
+        repo.find_reference(tracking).unwrap().delete().unwrap();
+        assert_eq!(counts(), None);
+        repo.reference(tracking, remote, true, "fixture").unwrap();
+        repo.set_head_detached(local).unwrap();
+        assert_eq!(counts(), None);
     }
 
     #[test]
